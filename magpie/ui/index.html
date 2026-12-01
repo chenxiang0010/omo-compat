@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenCode Agent 模型</title>
+<meta name="magpie-agents-token" content="__MAGPIE_AGENTS_TOKEN__">
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <div class="title">
+    <img src="icon.svg" alt="" width="18" height="18">
+    <h1>Agent 模型</h1>
+  </div>
+  <div class="controls">
+    <label class="field">
+      <span>环境</span>
+      <select id="envSelect"></select>
+    </label>
+    <label class="field grow">
+      <span>筛选</span>
+      <input id="filter" type="search" placeholder="按 id 或描述过滤…" autocomplete="off">
+    </label>
+    <label class="check" title="同时列出 hidden 的维护用 agent">
+      <input id="showHidden" type="checkbox">
+      <span>含隐藏</span>
+    </label>
+    <button type="button" id="refresh">刷新</button>
+    <button type="button" id="reloadOpencode" title="执行 opencode reload，让改动立即生效">重载配置</button>
+    <button type="button" id="saveAll" class="accent" disabled>保存全部</button>
+  </div>
+</header>
+
+<div class="meta">
+  <span id="configPath" class="path">正在读取环境…</span>
+  <span id="status" class="status"></span>
+</div>
+
+<main id="list" class="list">
+  <div class="empty">正在加载 agent…</div>
+</main>
+
+<footer class="foot">
+  <span id="summary"></span>
+  <span class="hint">模型写成 <code>provider/model#variant</code>；留空表示回到默认（继承父会话或内置默认）。</span>
+</footer>
+
+<div id="toast" class="toast" hidden></div>
+</body>
+</html>

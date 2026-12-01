@@ -1,0 +1,50 @@
+{
+  "name": "magpie-opencode-agents",
+  "version": "0.1.0",
+  "description": "Magpie page plugin to inspect OpenCode agents and set their model (Windows and WSL)",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "lib",
+    "page",
+    "ui",
+    "README.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "agents",
+    "page"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "jsonc-parser": "3.3.1"
+  },
+  "magpie": {
+    "name": "OpenCode Agents",
+    "icon": "page/icon.svg",
+    "summary": {
+      "en": "List OpenCode agents and set the model each one uses, for Windows and WSL.",
+      "zh": "列出 OpenCode 可见 agent，为每个 agent 设置模型，支持 Windows 与 WSL 两套配置。"
+    },
+    "page": {
+      "title": "OpenCode Agents",
+      "titles": {
+        "zh": "OpenCode Agent 模型",
+        "zh-TW": "OpenCode Agent 模型",
+        "ja": "OpenCode Agent モデル"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 3489,
+        "option": "port"
+      }
+    },
+    "options": {
+      "port": 3489
+    }
+  }
+}
