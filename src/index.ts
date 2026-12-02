@@ -5,11 +5,22 @@ import { DISABLEABLE_BUILTINS, disabledAgentIDs, disablesBuiltinAgents, readAgen
 import { LSP_ENTRY, findPackageRoot, readSkills } from "./assets"
 import { backgroundCancelTool, backgroundOutputTool, backgroundTaskTool } from "./background"
 import { formatBoulderContext, isNotepadPath, notepadWriteError, readBoulderState } from "./boulder"
+import {
+  createGoal,
+  formatGoalContext,
+  goalForSession,
+  listGoals,
+  readGoalFile,
+  updateGoal,
+  writeGoalFile,
+  type GoalFile,
+} from "./goal"
 import { lookAtTool } from "./look-at"
 import type { PromptFile, SessionLike } from "./sessions"
 import { normalizeSubagentInput } from "./mapping"
 
 const TOOL_NAME = "call_omo_agent"
+const GOAL_TOOLS = { create: "create_goal", get: "get_goal", update: "update_goal" } as const
 
 const LEGACY_INPUT_PROPERTIES = {
   subagent_type: { type: "string", description: "Legacy alias for agent" },
@@ -38,6 +49,15 @@ const COMMANDS = [
     skill: "ulw-execute",
   },
 ] as const
+
+// OpenCode V2 already ships a native /goal command ("keep working until an objective is met
+// [pause|resume|clear]"), a drive loop with its own session storage. A plugin command with the
+// same name loses the registration silently, so this one is named goal-state: same state file,
+// different job.
+const GOAL_COMMAND = {
+  name: "goal-state",
+  description: "Show this session's registered goal, or set one: /goal-state <objective>",
+} as const
 
 type AnyRecord = Record<string, unknown>
 
@@ -175,20 +195,34 @@ export default Plugin.define({
       }),
     )
 
+    // Resolve the project directory for a session, falling back to the plugin location.
+    const sessionDirectory = async (sessionID: string): Promise<string> => {
+      try {
+        const info = (await ctx.session.get({ sessionID })) as unknown as AnyRecord
+        const location = info?.location as AnyRecord | undefined
+        if (typeof location?.directory === "string") return location.directory
+      } catch {
+        // fall through to the plugin location
+      }
+      return ctx.location.directory
+    }
+
     register(
       await ctx.session.hook("context", async (event) => {
-        let directory: string = ctx.location.directory
-        try {
-          const info = (await ctx.session.get({ sessionID: event.sessionID })) as unknown as AnyRecord
-          const location = info?.location as AnyRecord | undefined
-          if (typeof location?.directory === "string") directory = location.directory
-        } catch {
-          // fall back to the plugin location
+        const directory = await sessionDirectory(event.sessionID)
+
+        // Goal first: it states why the work exists, which frames the plan below it.
+        const goals = readGoalFile(directory)
+        const goal = goalForSession(goals, event.sessionID)
+        if (goal) {
+          const block = formatGoalContext(goal, directory)
+          if (block) event.system.push({ type: "text", text: block })
         }
+
         const state = readBoulderState(directory)
         if (!state) return
-        const block = formatBoulderContext(state, directory)
-        if (block) event.system.push({ type: "text", text: block })
+        const boulder = formatBoulderContext(state, directory)
+        if (boulder) event.system.push({ type: "text", text: boulder })
       }),
     )
 
@@ -198,6 +232,171 @@ export default Plugin.define({
         const input = (event.input ?? {}) as AnyRecord
         const filePath = text(input.filePath) ?? text(input.path) ?? text(input.file_path)
         if (filePath && isNotepadPath(filePath)) throw new Error(notepadWriteError(filePath))
+      }),
+    )
+
+    // Goal state: one open goal per session, persisted in .omo/goal.json and re-injected on
+    // every context build so it survives compaction and session resume. State only - no work runs.
+    register(
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: GOAL_TOOLS.create,
+          description:
+            "Register this session's goal: a persistent, single, recoverable statement of what must be delivered. " +
+            "State only - it starts no work, edits no plan and runs no command. One session holds at most one open " +
+            "goal; close it with update_goal before registering another. Re-injected into context on every turn.",
+          input: {
+            type: "object",
+            properties: {
+              objective: {
+                type: "string",
+                description: "What must be delivered, in detail: the plan, the concrete end state and how completion is judged",
+              },
+              plan_path: { type: "string", description: "Path to the work plan this goal executes, for example .omo/plans/x.md" },
+              delivery_mode: {
+                type: "string",
+                enum: ["direct", "make-pr", "ship"],
+                description: "How the result ships: direct (no commit), make-pr (pull request), ship (merge to done)",
+              },
+              verification: {
+                type: "array",
+                items: { type: "string" },
+                description: "The checks that must pass before this goal counts as complete",
+              },
+            },
+            required: ["objective"],
+            additionalProperties: false,
+          },
+          options: { codemode: true },
+          execute: async (input, context) => {
+            const sessionID = text((context as unknown as AnyRecord).sessionID)
+            const directory = await sessionDirectory(sessionID ?? "")
+            const file = readGoalFile(directory)
+            const result = createGoal(file, sessionID, (input ?? {}) as AnyRecord)
+            if (!result.ok) return { content: "[ERROR] " + result.error }
+            writeGoalFile(directory, file)
+            return {
+              content:
+                "Goal registered: " +
+                result.goal.goal_id +
+                " (session " +
+                result.goal.session_id +
+                ", status active).\n" +
+                JSON.stringify(
+                  {
+                    goal_id: result.goal.goal_id,
+                    session_id: result.goal.session_id,
+                    status: result.goal.status,
+                    created_at: result.goal.created_at,
+                  },
+                  null,
+                  2,
+                ),
+            }
+          },
+        })
+
+        editor.add({
+          name: GOAL_TOOLS.get,
+          description:
+            "Read the goal of this session, or every goal in the project when all=true. Returns the goal's objective, " +
+            "plan, delivery mode, verification list and lifecycle status.",
+          input: {
+            type: "object",
+            properties: {
+              session_id: { type: "string", description: "Session to read; defaults to the calling session" },
+              all: { type: "boolean", description: "Return every goal in the project, newest first" },
+            },
+            additionalProperties: false,
+          },
+          options: { codemode: true },
+          execute: async (input, context) => {
+            const raw = (input ?? {}) as AnyRecord
+            const sessionID = text(raw.session_id) ?? text((context as unknown as AnyRecord).sessionID)
+            const directory = await sessionDirectory(sessionID ?? "")
+            const file = readGoalFile(directory)
+            if (raw.all === true) {
+              const goals = listGoals(file)
+              if (goals.length === 0) return { content: "No goals recorded in " + directory }
+              return { content: JSON.stringify(goals, null, 2) }
+            }
+            const goal = goalForSession(file, sessionID)
+            if (!goal) return { content: "No goal registered for session " + (sessionID ?? "(unknown)") }
+            return { content: JSON.stringify(goal, null, 2) }
+          },
+        })
+
+        editor.add({
+          name: GOAL_TOOLS.update,
+          description:
+            "Move a goal through its lifecycle: active, blocked, partial, completed, cancelled. Use blocked or partial " +
+            "when work stopped with gaps - those keep being re-injected so the shortfall stays visible.",
+          input: {
+            type: "object",
+            properties: {
+              goal_id: { type: "string", description: "Goal to update, as returned by create_goal or get_goal" },
+              status: {
+                type: "string",
+                enum: ["active", "blocked", "partial", "completed", "cancelled"],
+                description: "New lifecycle status",
+              },
+              reason: { type: "string", description: "Why the goal moved, for example the remaining gaps" },
+            },
+            required: ["goal_id", "status"],
+            additionalProperties: false,
+          },
+          options: { codemode: true },
+          execute: async (input, context) => {
+            const sessionID = text((context as unknown as AnyRecord).sessionID)
+            const directory = await sessionDirectory(sessionID ?? "")
+            const file = readGoalFile(directory)
+            const result = updateGoal(file, sessionID, (input ?? {}) as AnyRecord)
+            if (!result.ok) return { content: "[ERROR] " + result.error }
+            writeGoalFile(directory, file)
+            return { content: JSON.stringify(result.goal, null, 2) }
+          },
+        })
+      }),
+    )
+
+    register(
+      await ctx.command.transform((editor) => {
+        editor.add({
+          name: GOAL_COMMAND.name,
+          description: GOAL_COMMAND.description,
+          execute: async ({ sessionID, prompt }) => {
+            const argument = ((prompt as { text?: string } | undefined)?.text ?? "").trim()
+            const directory = await sessionDirectory(sessionID)
+            const file: GoalFile = readGoalFile(directory)
+            const current = goalForSession(file, sessionID)
+
+            if (!argument) {
+              const block = current ? formatGoalContext(current, directory) : undefined
+              await ctx.session.prompt({
+                sessionID,
+                text: block ?? "No goal is registered for this session. Set one with /goal-state <objective>.",
+              })
+              return
+            }
+
+            const result = createGoal(file, sessionID, { objective: argument })
+            if (!result.ok) {
+              await ctx.session.prompt({
+                sessionID,
+                text:
+                  "[ERROR] " +
+                  result.error +
+                  (result.existing ? "\nCurrent goal:\n" + JSON.stringify(result.existing, null, 2) : ""),
+              })
+              return
+            }
+            writeGoalFile(directory, file)
+            await ctx.session.prompt({
+              sessionID,
+              text: "Goal registered: " + result.goal.goal_id + "\n\n" + (formatGoalContext(result.goal, directory) ?? ""),
+            })
+          },
+        })
       }),
     )
 

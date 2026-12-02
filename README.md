@@ -3,8 +3,9 @@
 One OpenCode V2 plugin that replaces the pieces of `oh-my-openagent` that were lost in V2.
 Installing it in `plugins` is the whole setup: the plugin registers the compatibility layer,
 the 11 agent prompts, the LSP MCP server, the `ulw-plan` / `ulw-execute` skills and their
-slash commands, plus the P2 tools (`look_at`, `background_task`, `background_output`,
-`background_cancel`, boulder context and the notepad write guard).
+slash commands, the P2 tools (`look_at`, `background_task`, `background_output`,
+`background_cancel`, boulder context and the notepad write guard), and the goal state
+(`create_goal`, `get_goal`, `update_goal`, `/goal-state`).
 
 ```jsonc
 // opencode.jsonc
@@ -126,6 +127,70 @@ Notepad guard: the `execute.before` hook refuses the `write` tool for
 `.omo/notepads/...` and `.sisyphus/notepads/...`. Append with `edit` or a shell `>>`
 instead.
 
+### 7. Goal state
+
+OpenCode V2 already ships a native `/goal` command: `keep working until an objective is met
+[pause|resume|clear]`. That one is a drive loop with its own session storage and its own status
+words (`active`, `paused`, `achieved`). A plugin command registered under the same name loses
+silently, so this plugin does not touch it. It adds a separate, durable record of *what the
+session is for*, which survives compaction and session resume.
+
+Three tools, all `codemode`:
+
+| Tool | What it does |
+| --- | --- |
+| `create_goal` | Registers one goal for the calling session. Refuses when that session already has an open goal, and returns the existing one instead. |
+| `get_goal` | Reads the calling session's goal. `all: true` returns every goal in the project. |
+| `update_goal` | Moves a goal to another status. A status change without a new `reason` drops the stale one. |
+
+Plus one command, `/goal-state`, which shows the current goal or sets one from its argument.
+
+```
+create_goal({
+  objective: "Execute .omo/plans/demo.md: 19 implementation tasks and 4 final verification tasks.",
+  plan_path: ".omo/plans/demo.md",
+  delivery_mode: "direct",              // direct | make-pr | ship
+  verification: [
+    "Every top-level checkbox is [x] or [~]",
+    "Every finished task has an independent verification receipt",
+  ],
+})
+```
+
+State lives in `.omo/goal.json`, keyed by session ID:
+
+```json
+{
+  "version": 1,
+  "goals": {
+    "ses_abc": {
+      "goal_id": "goal_mx6ajpz",
+      "session_id": "ses_abc",
+      "objective": "…",
+      "plan_path": ".omo/plans/demo.md",
+      "delivery_mode": "direct",
+      "verification": ["…"],
+      "status": "active",
+      "created_at": "2026-12-02T15:43:08.599Z",
+      "updated_at": "2026-12-02T15:43:42.771Z"
+    }
+  }
+}
+```
+
+Statuses: `active` → `completed` | `blocked` | `partial` | `cancelled`. One session holds at most
+one open goal (`active`, `blocked`, `partial`); a closed goal can be replaced.
+
+The `context` hook injects a `<Goal_Context>` block before the boulder block. It carries the plan
+path, live checkbox progress from the plan file, the objective, delivery mode, status, the
+completion criteria, and — for anything but `active` — the reason. `completed` and `cancelled`
+goals are not injected at all; `blocked` and `partial` stay visible on purpose, with a line telling
+the model to report the gap rather than claim success.
+
+The goal block and the boulder block answer different questions: the goal says what the session
+must deliver and how completion is judged, boulder says which plan is loaded, how far it got and
+where the worktree is.
+
 ## Layout
 
 ```
@@ -136,11 +201,14 @@ src/sessions.ts       session message normalization, status and wait helpers
 src/look-at.ts        look_at tool: attachments, prompt, child session
 src/background.ts     background_task, background_output, background_cancel
 src/boulder.ts        boulder state, plan progress, notepad guard
+src/goal.ts           goal state: one open goal per session, persisted in .omo/goal.json
 src/index.ts          the plugin
 test/mapping.test.ts    argument mapping tests
 test/assets.test.ts     bundled asset tests
 test/p2.test.ts         look_at, session and boulder tests
 test/background.test.ts background tool tests
+test/goal.test.ts       goal state tests
+test/goal-plugin.test.ts goal tools and /goal-state command tests
 vendor/agents/        11 agent prompts + manifest.json
 vendor/lsp/           LSP MCP server source (lsp-tools-mcp + lsp-core + mcp-stdio-core)
 vendor/skills/        ulw-plan and ulw-execute
@@ -184,3 +252,8 @@ bun run typecheck
 - Agent registration overrides agents with the same id, including the built-in `explore`. Set
   `options.agents: false` (all) or `options.disabled_agents: [...]` (some) if a project wants its
   own definitions.
+- Slash commands (`/goal-state`, `/ulw-plan`, `/ulw-execute`) only run in an interactive surface.
+  `opencode run` sends the text to the model instead of dispatching it as a command, so the model
+  may call `create_goal` itself but the command path never executes.
+- The goal record is per session, not per project run. Resuming a session keeps its goal; a brand
+  new session starts with none.
